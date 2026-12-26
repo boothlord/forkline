@@ -602,6 +602,94 @@ export async function branch(
   };
 }
 
+/**
+ * One level of a nested branch: the strategies to try and how to verify
+ * them, plus per-level branch options that override the nested defaults.
+ */
+export interface BranchLevelSpec {
+  readonly strategies: readonly Strategy[];
+  readonly verify: Verify;
+  readonly options?: BranchOptions;
+}
+
+/**
+ * A nested level is either a fixed spec or a factory that receives the
+ * previous level's result (undefined for the first level) and the depth.
+ * The factory form lets a level depend on what the previous winner proved,
+ * for example a verify baseline taken from the winner's score.
+ */
+export type BranchLevel =
+  | BranchLevelSpec
+  | ((previous: BranchResult | undefined, depth: number) => BranchLevelSpec);
+
+export interface NestedBranchResult {
+  /** One result per level that ran, in order. */
+  readonly levels: readonly BranchResult[];
+  /** Winner of the deepest level that produced one, if every level did. */
+  readonly winner?: { readonly strategy: string; readonly machine: OciMachine };
+  /** Depth of the winning level (0-based), when there is a winner. */
+  readonly winnerDepth?: number;
+}
+
+/**
+ * Nested branching: branch(), then branch() again from the promoted
+ * winner, for as many levels as given. Each level captures the previous
+ * winner live, so memory state carries through every level: a counter the
+ * level 1 winner kept is the counter level 2 branches inherit.
+ *
+ * Stops early when a level produces no winner; the levels that ran are
+ * still returned, with no overall winner. `options` are defaults for every
+ * level; a level's own options override them, except `onEvent`, where both
+ * the nested and the level callback are called. Level names default to
+ * `<name>-l<depth+1>` so branch machines stay distinguishable per level.
+ *
+ * Earlier winners stay alive (each is the next level's source); removing
+ * them, the original source, and any kept points is the caller's job.
+ */
+export async function branchNested(
+  client: Client,
+  source: OciMachine,
+  network: Network | NetworkId | null,
+  levels: readonly BranchLevel[],
+  options: BranchOptions = {},
+): Promise<NestedBranchResult> {
+  if (levels.length === 0) {
+    throw new ForklineError("branchNested needs at least one level");
+  }
+  const results: BranchResult[] = [];
+  let current = source;
+  let previous: BranchResult | undefined;
+  for (let depth = 0; depth < levels.length; depth += 1) {
+    const level = levels[depth] as BranchLevel;
+    const spec = typeof level === "function" ? level(previous, depth) : level;
+    const levelOptions = spec.options ?? {};
+    const onEvent =
+      options.onEvent !== undefined || levelOptions.onEvent !== undefined
+        ? (event: AuditEvent): void => {
+            options.onEvent?.(event);
+            levelOptions.onEvent?.(event);
+          }
+        : undefined;
+    const result = await branch(client, current, network, spec.strategies, spec.verify, {
+      ...options,
+      ...levelOptions,
+      name: levelOptions.name ?? `${options.name ?? "forkline"}-l${depth + 1}`,
+      ...(onEvent !== undefined ? { onEvent } : {}),
+    });
+    results.push(result);
+    previous = result;
+    if (result.winner === undefined) {
+      return { levels: results };
+    }
+    current = result.winner.machine;
+    if (depth === levels.length - 1) {
+      return { levels: results, winner: result.winner, winnerDepth: depth };
+    }
+  }
+  // Unreachable: the loop returns on the last level or on a missing winner.
+  return { levels: results };
+}
+
 export interface RollbackOptions {
   readonly name?: string;
   /** Egress for the rolled-back machine. Default false. */

@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connect, MiB, type Client, type OciMachine } from "virtax";
 import { control, type Control } from "virtax/testing";
-import { branch, decodeOutput, rollback, type Strategy, type Verify } from "../src/index.js";
+import {
+  branch,
+  branchNested,
+  decodeOutput,
+  rollback,
+  type Strategy,
+  type Verify,
+} from "../src/index.js";
 import {
   fakeServiceExec,
   seedServiceState,
@@ -19,6 +26,10 @@ interface Harness {
   source: OciMachine;
   /** Seeds fake forks with the captured state; see fake-service.ts. */
   seedFork: (event: { type: string; machineId?: string }) => void;
+  /** Seeds fake forks with an arbitrary captured state (nested levels). */
+  seedWith: (
+    state: ServiceState,
+  ) => (event: { type: string; machineId?: string }) => void;
 }
 
 async function harness(t: { after: (fn: () => Promise<void>) => void }): Promise<Harness> {
@@ -65,10 +76,18 @@ async function harness(t: { after: (fn: () => Promise<void>) => void }): Promise
         });
       }
     },
+    seedWith: (state) => (event) => {
+      if (event.type === "fork-done" && event.machineId !== undefined) {
+        seedServiceState(cluster, event.machineId, state);
+      }
+    },
   };
 }
 
-function verifyService(egressSeen?: Map<string, unknown>): Verify {
+function verifyService(
+  egressSeen?: Map<string, unknown>,
+  baseline: number = BASELINE,
+): Verify {
   return async ({ client, machine, strategy }) => {
     if (egressSeen !== undefined) {
       const net = await client.machine.net(machine.id, "eth0");
@@ -80,7 +99,7 @@ function verifyService(egressSeen?: Map<string, unknown>): Verify {
     if (result.code !== 0) return { ok: false, detail: "service unreachable" };
     const state = JSON.parse(decodeOutput(result.output)) as ServiceState;
     return {
-      ok: state.healthy && state.counter > BASELINE,
+      ok: state.healthy && state.counter > baseline,
       score: state.counter,
       detail: `healthy=${state.healthy} counter=${state.counter}`,
     };
@@ -251,5 +270,111 @@ test("highest score wins even when it is not the first passing branch", async (t
   assert.deepEqual(
     machines.map((machine) => machine.id).sort(),
     [source.id, result.winner.machine.id].sort(),
+  );
+});
+
+const level2Strategies: Strategy[] = [
+  { name: "kill-winner", command: serviceCommand("kill") },
+  { name: "restart-winner", command: serviceCommand("restart") },
+  { name: "repair-again", command: serviceCommand("repair") },
+];
+
+test("nested branching: winner of winner, counter carries through both levels", async (t) => {
+  const { client, networkId, source, seedFork, seedWith } = await harness(t);
+  const result = await branchNested(client, source, networkId, [
+    {
+      strategies,
+      verify: verifyService(),
+      options: { onEvent: seedFork },
+    },
+    (previous) => {
+      // Level 2 baseline is the counter the level 1 winner proved it kept.
+      const level2Baseline =
+        previous?.outcomes.find((outcome) => outcome.status === "winner")?.score ??
+        BASELINE;
+      return {
+        strategies: level2Strategies,
+        verify: verifyService(undefined, level2Baseline),
+        options: {
+          onEvent: seedWith({
+            counter: level2Baseline,
+            healthy: true,
+            mode: "fixed",
+          }),
+        },
+      };
+    },
+  ]);
+
+  assert.equal(result.levels.length, 2);
+  assert.equal(result.winnerDepth, 1);
+  assert.equal(result.winner?.strategy, "repair-again");
+
+  const [level1, level2] = result.levels as [
+    (typeof result.levels)[number],
+    (typeof result.levels)[number],
+  ];
+  assert.equal(level1.winner?.strategy, "repair-in-place");
+  assert.deepEqual(
+    level1.outcomes.map((outcome) => [outcome.strategy, outcome.status]),
+    [
+      ["destructive-kill", "rejected"],
+      ["restart-service", "rejected"],
+      ["repair-in-place", "winner"],
+    ],
+  );
+  assert.deepEqual(
+    level2.outcomes.map((outcome) => [outcome.strategy, outcome.status]),
+    [
+      ["kill-winner", "rejected"],
+      ["restart-winner", "rejected"],
+      ["repair-again", "winner"],
+    ],
+  );
+
+  // Counter continuity through both captures: 5 -> 6 -> 7.
+  const level1Score = level1.outcomes.find(
+    (outcome) => outcome.status === "winner",
+  )?.score;
+  const level2Score = level2.outcomes.find(
+    (outcome) => outcome.status === "winner",
+  )?.score;
+  assert.equal(level1Score, BASELINE + 1);
+  assert.equal(level2Score, BASELINE + 2);
+
+  assert.deepEqual(level1.cleanupErrors, []);
+  assert.deepEqual(level2.cleanupErrors, []);
+  assert.equal(level1.pointKept, false);
+  assert.equal(level2.pointKept, false);
+
+  // Losers at both levels are gone; source and both winners remain.
+  assert.ok(level1.winner !== undefined && level2.winner !== undefined);
+  const machines = await client.machine.list();
+  assert.deepEqual(
+    machines.map((machine) => machine.id).sort(),
+    [source.id, level1.winner.machine.id, level2.winner.machine.id].sort(),
+  );
+  const winnerNet = await client.machine.net(result.winner.machine.id, "eth0");
+  assert.equal(winnerNet.egress, false);
+});
+
+test("nested branching stops when a level has no winner", async (t) => {
+  const { client, networkId, source, seedFork } = await harness(t);
+  const result = await branchNested(client, source, networkId, [
+    {
+      strategies: strategies.slice(0, 2),
+      verify: verifyService(),
+      options: { onEvent: seedFork },
+    },
+    { strategies: level2Strategies, verify: verifyService() },
+  ]);
+
+  assert.equal(result.levels.length, 1);
+  assert.equal(result.winner, undefined);
+  assert.equal(result.winnerDepth, undefined);
+  const machines = await client.machine.list();
+  assert.deepEqual(
+    machines.map((machine) => machine.id),
+    [source.id],
   );
 });

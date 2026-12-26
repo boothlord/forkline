@@ -1,6 +1,14 @@
 import { connect, MiB, type Client, type OciMachine } from "virtax";
 import { control, type Control } from "virtax/testing";
-import { branch, decodeOutput, removeMachine, type Strategy, type Verify } from "./index.js";
+import {
+  branch,
+  branchNested,
+  decodeOutput,
+  removeMachine,
+  type BranchResult,
+  type Strategy,
+  type Verify,
+} from "./index.js";
 import {
   SERVICE_CLI_PY,
   SERVICE_PY,
@@ -18,6 +26,11 @@ import {
  *   repair-in-place    fixes the mode, counter keeps counting
  * Verify requires healthy AND counter past the capture baseline, so only a
  * branch that inherited the running memory can win.
+ *
+ * Nested mode (demo:nested) branches again from the promoted winner with a
+ * second set of strategies. The level 2 baseline is the level 1 winner's
+ * counter, so continuity has to carry through both captures:
+ * baseline 5, level 1 winner 6, level 2 winner past 6.
  */
 
 const IMAGE = process.env.FORKLINE_IMAGE ?? "docker.io/library/python:3.13-alpine";
@@ -115,6 +128,41 @@ function demoVerify(baseline: number): Verify {
   };
 }
 
+function nestedLevel2Strategies(): Strategy[] {
+  return [
+    { name: "kill-winner", command: serviceCommand("kill") },
+    { name: "restart-winner", command: serviceCommand("restart") },
+    { name: "repair-again", command: serviceCommand("repair") },
+  ];
+}
+
+function printResult(result: BranchResult): void {
+  console.log(`capture ${result.captureMs}ms, total ${result.totalMs}ms`);
+  console.log(
+    ["strategy", "status", "score", "fork", "run", "verify", "detail"]
+      .map((cell) => cell.padEnd(18))
+      .join(""),
+  );
+  for (const outcome of result.outcomes) {
+    console.log(
+      [
+        outcome.strategy,
+        outcome.status,
+        outcome.score === undefined ? "-" : String(outcome.score),
+        outcome.forkMs === undefined ? "-" : `${outcome.forkMs}ms`,
+        outcome.strategyMs === undefined ? "-" : `${outcome.strategyMs}ms`,
+        outcome.verifyMs === undefined ? "-" : `${outcome.verifyMs}ms`,
+        outcome.detail ?? "",
+      ]
+        .map((cell) => cell.padEnd(18))
+        .join(""),
+    );
+  }
+  if (result.cleanupErrors.length > 0) {
+    console.log(`cleanup errors: ${JSON.stringify(result.cleanupErrors)}`);
+  }
+}
+
 async function run(mode: "fake" | "real"): Promise<void> {
   let cluster: Control | undefined;
   let client: Client;
@@ -159,30 +207,7 @@ async function run(mode: "fake" | "real"): Promise<void> {
       },
     );
 
-    console.log(`capture ${result.captureMs}ms, total ${result.totalMs}ms`);
-    console.log(
-      ["strategy", "status", "score", "fork", "run", "verify", "detail"]
-        .map((cell) => cell.padEnd(18))
-        .join(""),
-    );
-    for (const outcome of result.outcomes) {
-      console.log(
-        [
-          outcome.strategy,
-          outcome.status,
-          outcome.score === undefined ? "-" : String(outcome.score),
-          outcome.forkMs === undefined ? "-" : `${outcome.forkMs}ms`,
-          outcome.strategyMs === undefined ? "-" : `${outcome.strategyMs}ms`,
-          outcome.verifyMs === undefined ? "-" : `${outcome.verifyMs}ms`,
-          outcome.detail ?? "",
-        ]
-          .map((cell) => cell.padEnd(18))
-          .join(""),
-      );
-    }
-    if (result.cleanupErrors.length > 0) {
-      console.log(`cleanup errors: ${JSON.stringify(result.cleanupErrors)}`);
-    }
+    printResult(result);
     if (result.winner === undefined) {
       throw new Error("no strategy passed verification");
     }
@@ -211,12 +236,142 @@ async function run(mode: "fake" | "real"): Promise<void> {
   }
 }
 
+async function runNested(mode: "fake" | "real"): Promise<void> {
+  let cluster: Control | undefined;
+  let client: Client;
+  if (mode === "fake") {
+    cluster = await control({ exec: fakeServiceExec() });
+    client = await connect({ endpoint: "fake", apiKey: "fake" });
+    console.log(
+      "Forkline nested demo (fake control plane: timings are fake, no cluster involved)",
+    );
+  } else {
+    client = await connect();
+    console.log("Forkline nested demo (real cluster)");
+  }
+
+  try {
+    const { networkId, run, source, baseline } = await setupSource(client);
+    console.log(
+      `source ${source.id} running a broken service, counter baseline ${baseline}`,
+    );
+    const concurrency = Number(process.env.FORKLINE_CONCURRENCY ?? "3");
+
+    // Fake forks do not inherit guest memory, so seed each fake fork with
+    // the state its source had at capture time (see fake-service.ts). On a
+    // real cluster the fork inherits it from copied memory instead, at
+    // both levels.
+    const seed = (state: ServiceState) => (event: { type: string; machineId?: string }) => {
+      if (cluster !== undefined && event.type === "fork-done" && event.machineId) {
+        seedServiceState(cluster, event.machineId, state);
+      }
+    };
+
+    const result = await branchNested(
+      client,
+      source,
+      networkId as `net_${string}`,
+      [
+        {
+          strategies: demoStrategies(),
+          verify: demoVerify(baseline),
+          options: {
+            onEvent: seed({ counter: baseline, healthy: false, mode: "broken" }),
+          },
+        },
+        (previous) => {
+          // Level 2 baseline: the counter the level 1 winner proved it
+          // kept (its verify score). Continuity must carry past it again.
+          const winnerOutcome = previous?.outcomes.find(
+            (outcome) => outcome.status === "winner",
+          );
+          const level2Baseline = winnerOutcome?.score ?? baseline;
+          return {
+            strategies: nestedLevel2Strategies(),
+            verify: demoVerify(level2Baseline),
+            options: {
+              onEvent: seed({
+                counter: level2Baseline,
+                healthy: true,
+                mode: "fixed",
+              }),
+            },
+          };
+        },
+      ],
+      { name: `forkline-nested-${run}`, concurrency, keepPoint: true },
+    );
+
+    result.levels.forEach((level, depth) => {
+      console.log(`level ${depth + 1}:`);
+      printResult(level);
+      if (level.winner !== undefined) {
+        console.log(
+          `level ${depth + 1} winner ${level.winner.strategy} on machine ` +
+            `${level.winner.machine.id} (still running, egress off)`,
+        );
+      }
+      console.log(`level ${depth + 1} point ${level.point.id} kept for rollback`);
+    });
+    if (result.winner === undefined) {
+      throw new Error("nested demo produced no winner at every level");
+    }
+    const counters = result.levels.map(
+      (level) => level.outcomes.find((outcome) => outcome.status === "winner")?.score,
+    );
+    console.log(
+      `counter continuity: baseline ${baseline} -> level 1 winner ${counters[0]} ` +
+        `-> level 2 winner ${counters[1]}`,
+    );
+
+    if (mode === "fake") {
+      for (const level of [...result.levels].reverse()) {
+        if (level.winner !== undefined) {
+          await removeMachine(client, level.winner.machine);
+        }
+        await client.point.remove(level.point);
+      }
+      await removeMachine(client, source);
+      await client.network.remove(networkId as `net_${string}`);
+      console.log(
+        "fake nested demo cleaned up: winners, source, points and network removed",
+      );
+    } else {
+      const winners = result.levels
+        .map((level) => level.winner?.machine.id)
+        .filter((id) => id !== undefined)
+        .join(",");
+      const points = result.levels.map((level) => level.point.id).join(",");
+      console.log(
+        `left running for inspection: source=${source.id} winners=${winners} ` +
+          `points=${points} network=${networkId}`,
+      );
+      console.log("remove them with vx when done (vx machine remove, after stopping)");
+    }
+  } finally {
+    await client.close();
+    await cluster?.close();
+  }
+}
+
 const mode = process.argv[2];
-if (mode !== "fake" && mode !== "real") {
-  console.error("usage: demo.js <fake|real>");
+const nested = mode === "nested" || mode === "nested-real";
+const effectiveMode: "fake" | "real" | undefined =
+  mode === "fake"
+    ? "fake"
+    : mode === "real" || mode === "nested-real"
+      ? "real"
+      : mode === "nested"
+        ? // demo:nested runs fake unless a real cluster is configured.
+          process.env.VIRTAX_API !== undefined
+          ? "real"
+          : "fake"
+        : undefined;
+if (effectiveMode === undefined) {
+  console.error("usage: demo.js <fake|real|nested|nested-real>");
   process.exit(2);
 }
-run(mode).catch((error: unknown) => {
+(nested ? runNested(effectiveMode) : run(effectiveMode)).catch((error: unknown) => {
   console.error(error instanceof Error ? error.message : String(error));
   if (error !== null && typeof error === "object" && "failure" in error) {
     console.error(JSON.stringify(error.failure));

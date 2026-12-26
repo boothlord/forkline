@@ -141,6 +141,73 @@ Options worth knowing:
 - `signal`: aborting cleans up every branch created so far and the point
   (unless `keepPoint`), then throws with the cleanup errors attached.
 
+## Nested branching
+
+`branchNested` branches again from the promoted winner, for as many
+levels as you give it. Each level captures the previous winner live, so
+memory state carries through every level. A level can be a fixed spec or
+a factory that receives the previous level's result, which is how the
+nested demo sets its level 2 baseline from the level 1 winner's counter:
+
+```ts
+import { branchNested } from "./src/index.js";
+
+const result = await branchNested(client, sourceMachine, network, [
+  { strategies: firstFixes, verify: verifyCounterPast(5) },
+  (previous) => {
+    const winnerScore = previous?.outcomes.find(
+      (outcome) => outcome.status === "winner",
+    )?.score;
+    return {
+      strategies: secondFixes,
+      verify: verifyCounterPast(winnerScore ?? 5),
+    };
+  },
+]);
+```
+
+It stops early when a level produces no winner and returns the levels
+that ran. Earlier winners stay alive (each is the next level's source);
+removing them and any kept points is the caller's job.
+
+The nested demo runs the counter scenario two levels deep. Level 1 is
+the demo above (baseline 5, repair-in-place wins at 6). Level 2 forks
+the winner and tries to kill it, restart it, or repair it again, with
+the baseline now at 6, so only a branch that inherited the winner's
+memory a second time can win, past 6:
+
+```bash
+npm run demo:nested        # fake, unless VIRTAX_API is set
+npm run demo:nested:real   # real cluster, same code path as demo:real
+```
+
+Fake mode seeds each fake fork with its source's captured state at both
+levels, for the reason stated under Tests; real mode inherits it from
+copied memory. No real nested run has been recorded yet, so there are
+no real nested timings to quote. The recorded real run above is still
+the only real-cluster data point in this README.
+
+## Benchmark
+
+`npm run bench` repeats capture plus fork (one trivial strategy through
+the full `branch()` path) and reports median, min, and max for both:
+
+```bash
+npm run bench                          # fake, timings labelled fake
+FORKLINE_BENCH_RUNS=10 npm run bench   # more repetitions
+export VIRTAX_API=<control-node-address>
+export VIRTAX_API_KEY=<operator-api-key>
+npm run bench                          # real cluster, cleans up after itself
+```
+
+With no cluster configured the harness runs against the fake control
+plane and says so on every line that matters; those numbers measure an
+in-memory fake, not Virtax, and are not quoted here. With `VIRTAX_API`
+set, the same harness runs against your cluster on a 512 MiB, 1 CPU
+source machine and removes everything it creates. No real benchmark run
+has been recorded yet either; run it on your own cluster for numbers
+that mean something on your hardware.
+
 ## Tests
 
 ```bash
@@ -150,7 +217,9 @@ npm test
 Tests run against `virtax/testing` and cover winner selection, the
 all-strategies-fail path with rollback from the kept point, strategy
 timeouts, verify throwing, score-based selection across waves, egress
-being off inside branches, and loser cleanup.
+being off inside branches, loser cleanup, nested branching (winner of
+winner, counter continuity through both levels, loser cleanup at both
+levels), and nested branching stopping when a level has no winner.
 
 One fake-mode caveat, stated plainly: the fake control plane does not copy
 guest memory or files when a machine is forked from a point. The demo and
@@ -186,15 +255,20 @@ A fork is a copy of a running computer, and that cuts both ways:
   for a machine resumed from a point, so branch size is source size.
 - Real-cluster timings so far come from one demo run on one small
   laptop. Capture and fork timings in the audit events are measured per
-  run; your numbers will differ with machine size and host load.
+  run; your numbers will differ with machine size and host load. The
+  nested demo and the benchmark both have real modes through the same
+  code paths, but no real nested or benchmark run has been recorded
+  yet.
 - The source machine is left running and untouched. Promoting a winner
   does not swap traffic or names; wiring the winner into your system is
   the caller's job.
 
 ## Layout
 
-- `src/forkline.ts`: the library (`branch`, `rollback`, `removeMachine`).
-- `src/demo.ts`: the demo CLI, fake and real modes.
+- `src/forkline.ts`: the library (`branch`, `branchNested`, `rollback`,
+  `removeMachine`).
+- `src/demo.ts`: the demo CLI, fake, real, and nested modes.
+- `src/bench.ts`: the capture+fork benchmark harness, fake or real.
 - `src/fake-service.ts`: the demo workload, its Python service scripts for
   real machines, and the fake exec handler that simulates the same CLI.
 - `test/forkline.test.ts`: tests against the fake control plane.
