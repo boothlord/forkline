@@ -296,7 +296,7 @@ set, the same harness runs against your cluster on a 512 MiB, 1 CPU
 source machine and removes everything it creates. One recorded real
 benchmark on the same laptop cluster (26 December 2026, 5
 repetitions): capture median 170ms, min 142ms, max 593ms; fork
-median 227ms, min 227ms, max 293ms. Five repetitions on one small
+median 241ms, min 227ms, max 293ms. Five repetitions on one small
 laptop under whatever load it had; run it on your own cluster for
 numbers that mean something on your hardware.
 
