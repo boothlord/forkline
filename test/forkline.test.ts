@@ -39,7 +39,8 @@ async function harness(t: { after: (fn: () => Promise<void>) => void }): Promise
       cpus: 1,
       memory: MiB(512),
       devices: [client.machine.device.net({ name: "eth0", network, egress: false })],
-      command: ["sleep", "3600"],
+      command: ["sleep"],
+      args: ["3600"],
     },
     { wait: true },
   );

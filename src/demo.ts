@@ -39,21 +39,24 @@ async function status(client: Client, machine: OciMachine): Promise<ServiceState
 
 async function setupSource(client: Client): Promise<{
   networkId: string;
+  run: string;
   source: OciMachine;
   baseline: number;
 }> {
-  const network = await client.network.create({ name: "forkline-demo" });
-  const image = await client.image.oci(IMAGE, { name: "forkline-demo-boot" });
+  const run = Date.now().toString(36);
+  const network = await client.network.create({ name: `forkline-demo-${run}` });
+  const image = await client.image.oci(IMAGE, { name: `forkline-demo-boot-${run}` });
   const arrival = await client.machine.create(
     {
-      name: "forkline-demo-source",
+      name: `forkline-demo-source-${run}`,
       from: image,
       cpus: 1,
       memory: MiB(512),
       devices: [
         client.machine.device.net({ name: "eth0", network, egress: false }),
       ],
-      command: ["sleep", "3600"],
+      command: ["sleep"],
+      args: ["3600"],
       labels: { forkline: "demo-source" },
     },
     { wait: true },
@@ -85,7 +88,7 @@ async function setupSource(client: Client): Promise<{
   for (let tick = 0; tick < 5; tick += 1) {
     baseline = (await status(client, source)).counter;
   }
-  return { networkId: network.id, source, baseline };
+  return { networkId: network.id, run, source, baseline };
 }
 
 function demoStrategies(): Strategy[] {
@@ -125,7 +128,7 @@ async function run(mode: "fake" | "real"): Promise<void> {
   }
 
   try {
-    const { networkId, source, baseline } = await setupSource(client);
+    const { networkId, run, source, baseline } = await setupSource(client);
     console.log(
       `source ${source.id} running a broken service, counter baseline ${baseline}`,
     );
@@ -138,7 +141,7 @@ async function run(mode: "fake" | "real"): Promise<void> {
       demoStrategies(),
       demoVerify(baseline),
       {
-        name: "forkline-demo",
+        name: `forkline-demo-${run}`,
         concurrency,
         keepPoint: true,
         onEvent: (event) => {
@@ -215,5 +218,8 @@ if (mode !== "fake" && mode !== "real") {
 }
 run(mode).catch((error: unknown) => {
   console.error(error instanceof Error ? error.message : String(error));
+  if (error !== null && typeof error === "object" && "failure" in error) {
+    console.error(JSON.stringify(error.failure));
+  }
   process.exit(1);
 });
