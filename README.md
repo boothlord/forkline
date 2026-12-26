@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="Forkline" width="360"></p>
+<p align="center"><img src="assets/logo.png?v=2" alt="Forkline" width="360"></p>
 
 Git for a running computer. Forkline is a branching runtime for AI agents
 built on [Virtax](https://virtax.dev): it captures a point of a live machine,
