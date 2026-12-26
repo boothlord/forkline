@@ -58,8 +58,21 @@ async function setupSource(client: Client): Promise<{
     },
     { wait: true },
   );
-  if (!("arrived" in arrival) || arrival.arrived.kind !== "oci") {
-    throw new Error("source machine did not arrive as an oci machine");
+  if (!("arrived" in arrival)) {
+    const detail =
+      "calledOff" in arrival
+        ? `called off while ${arrival.doing}: ${arrival.why}`
+        : "overtaken by another request";
+    const machine = "calledOff" in arrival ? arrival.calledOff : arrival.overtaken;
+    throw new Error(
+      `source machine ${machine.id} did not arrive (${detail}); ` +
+        `phase=${machine.phase} kind=${machine.kind}`,
+    );
+  }
+  if (arrival.arrived.kind !== "oci") {
+    throw new Error(
+      `source machine ${arrival.arrived.id} arrived as kind=${arrival.arrived.kind}, expected oci`,
+    );
   }
   const source = arrival.arrived;
   await client.machine.fs.mkdir(source, "/app");
