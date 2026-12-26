@@ -186,9 +186,23 @@ npm run demo:nested:real   # real cluster, same code path as demo:real
 
 Fake mode seeds each fake fork with its source's captured state at both
 levels, for the reason stated under Tests; real mode inherits it from
-copied memory. No real nested run has been recorded yet, so there are
-no real nested timings to quote. The recorded real run above is still
-the only real-cluster data point in this README.
+copied memory. One recorded real nested run on the same single-node
+Virtax 0.1.21 laptop cluster (3.7 GiB RAM, `FORKLINE_CONCURRENCY=2`,
+512 MiB machines, 26 December 2026):
+
+```text
+level 1  capture 568ms  total 23175ms  forks 394/354/259ms
+         repair-in-place winner, counter 6 from baseline 5
+level 2  capture 188ms  total 22640ms  forks 223/289/203ms
+         repair-again winner, counter 7 from baseline 6
+counter continuity: 5 -> 6 -> 7
+audit ledger: 29 events, hash chain verifies (both levels)
+```
+
+The counter continued through two captures and two rounds of forks,
+which only happens if each level's winner inherited the previous
+winner's running memory. Totals include the demo's own service start
+and status polling, as above.
 
 ## Audit ledger
 
@@ -231,9 +245,15 @@ npm run demo:rollback        # fake, restored state seeded, labelled
 npm run demo:rollback:real   # real cluster, same code path as demo:real
 ```
 
-No real rollback run has been recorded yet. The fake mode seeds the
-restored machine with the capture-time state for the same reason the
-other fake modes seed forks, and says so in its output.
+The fake mode seeds the restored machine with the capture-time state
+for the same reason the other fake modes seed forks, and says so in
+its output. One recorded real rollback run on the same laptop cluster
+(26 December 2026): capture 662ms, total 23225ms, forks
+413/315/267ms, repair-in-place promoted at counter 6, then the
+rollback restored the capture state exactly: `healthy=false
+counter=6 capture baseline=5 matches-capture=true`. The restored
+machine was broken again with the counter back at the baseline, while
+the promoted winner kept running.
 
 ## Egress proof (opt-in)
 
@@ -273,9 +293,12 @@ With no cluster configured the harness runs against the fake control
 plane and says so on every line that matters; those numbers measure an
 in-memory fake, not Virtax, and are not quoted here. With `VIRTAX_API`
 set, the same harness runs against your cluster on a 512 MiB, 1 CPU
-source machine and removes everything it creates. No real benchmark run
-has been recorded yet either; run it on your own cluster for numbers
-that mean something on your hardware.
+source machine and removes everything it creates. One recorded real
+benchmark on the same laptop cluster (26 December 2026, 5
+repetitions): capture median 170ms, min 142ms, max 593ms; fork
+median 227ms, min 227ms, max 293ms. Five repetitions on one small
+laptop under whatever load it had; run it on your own cluster for
+numbers that mean something on your hardware.
 
 ## Tests
 
@@ -331,12 +354,14 @@ A fork is a copy of a running computer, and that cuts both ways:
   re-added by the caller.
 - Forks inherit the source's size; `cpus` and `memory` cannot be changed
   for a machine resumed from a point, so branch size is source size.
-- Real-cluster timings so far come from one demo run on one small
-  laptop. Capture and fork timings in the audit events are measured per
-  run; your numbers will differ with machine size and host load. The
-  nested demo, the rollback demo, the egress proof, and the benchmark
-  all have real modes through the same code paths, but no real nested,
-  rollback, egress-proof, or benchmark run has been recorded yet.
+- Real-cluster timings so far come from a handful of runs on one small
+  laptop (the demo, the nested demo, the rollback demo, and a
+  5-repetition benchmark, all 26 December 2026). Capture and fork
+  timings in the audit events are measured per run; your numbers will
+  differ with machine size and host load. The egress proof has a real
+  mode through the same code path, but no real egress-proof run has
+  been recorded yet, so egress blocking on a real cluster is asserted
+  by policy, not yet proven from inside a branch.
 - The audit ledger is tamper-evident, not tamper-proof: no signing key,
   so a full rewrite can recompute a consistent chain.
 - The source machine is left running and untouched. Promoting a winner
