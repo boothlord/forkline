@@ -1,0 +1,183 @@
+# Forkline
+
+Git for a running computer. Forkline is a branching runtime for AI agents
+built on [Virtax](https://virtax.dev): it captures a point of a live machine,
+forks one branch per strategy from that exact memory state, runs every
+strategy inside its own branch, verifies the results, promotes the winner
+(it stays alive), and removes the losers with their disks. A kept point can
+be rolled back to later.
+
+An agent that is about to do something risky no longer has to bet the whole
+machine on one attempt. It can try several futures at once from the same
+running state, keep the one that passes verification, and throw the rest
+away.
+
+## Why this needs Virtax
+
+Containers and ordinary cloud VMs can restart from an image or restore a
+disk snapshot. They cannot copy a computer that is currently running,
+process memory included. A Virtax point captures the machine as it is, and
+a machine created from that point carries on with the same processes, the
+same memory, and the same open state. Forkline is built entirely on that
+primitive:
+
+- `machine.capture` takes a point of the live source machine.
+- `image.point` plus `machine.create` forks branch machines that resume
+  from the point instead of booting fresh.
+- `machine.exec` runs strategies and verification inside each branch, no
+  SSH needed.
+- Per-device egress rules keep branches cut off from the network while
+  they experiment. A fork does not inherit the source machine's egress and
+  would default to everything allowed, so Forkline sets egress off (or a
+  caller-provided policy) at creation and again with `machine.setEgress`
+  before any strategy runs.
+- `machine.stop` and `machine.remove` with `disks: "all"` delete losing
+  branches completely.
+
+The demo proves the memory part, not just the disk part. The workload is a
+service with a counter that lives only in process memory. One strategy
+kills it, one restarts it (healthy again, but the counter resets to zero),
+and one repairs it in place. Verification requires the service to be
+healthy **and** the counter to be past its capture-time baseline, so only
+the branch that inherited the running memory can win.
+
+## Run the demo
+
+Fake mode needs no cluster. It runs the same `branch()` code against the
+SDK's in-memory fake control plane (`virtax/testing`):
+
+```bash
+npm install
+npm run demo:fake
+```
+
+Timings printed in fake mode are fake. They measure an in-memory control
+plane on your laptop, not a Virtax cluster.
+
+Real mode runs against your own Virtax cluster. `connect()` reads
+`VIRTAX_API` and `VIRTAX_API_KEY` from the environment:
+
+```bash
+export VIRTAX_API=<control-node-address>
+export VIRTAX_API_KEY=<operator-api-key>
+npm run demo:real
+```
+
+The demo creates a 512 MiB, 1 CPU machine from
+`docker.io/library/python:3.13-alpine` (override with `FORKLINE_IMAGE`),
+forks three branches, and leaves the winner, the source, the point, and
+the network running for inspection, printing their ids. Branch waves are
+capped by `FORKLINE_CONCURRENCY` (default 3); lower it on a small host,
+since the source plus the live branches all hold memory at once.
+
+## Use the library
+
+```ts
+import { connect } from "virtax";
+import { branch, rollback } from "./src/index.js";
+
+const client = await connect();
+const result = await branch(
+  client,
+  sourceMachine,          // a running oci machine
+  network,                // network for the branch net devices, or null to reuse the source's
+  [
+    { name: "aggressive-fix", command: ["sh", "-c", "./fix.sh --force"] },
+    { name: "careful-fix", command: ["sh", "-c", "./fix.sh --safe"] },
+  ],
+  async ({ client, machine }) => {
+    const check = await client.machine.exec(machine, ["./healthcheck.sh"]);
+    return { ok: check.code === 0, score: check.code === 0 ? 1 : 0 };
+  },
+  { concurrency: 3, keepPoint: true },
+);
+
+if (result.winner) {
+  console.log("promoted", result.winner.strategy, result.winner.machine.id);
+} else {
+  const restored = await rollback(client, result.point, network);
+  console.log("rolled back to", restored.id);
+}
+```
+
+Winner selection: highest verify score wins, a missing score counts as 0,
+ties go to the earliest strategy. Strategies run in waves of
+`concurrency`; after each wave only the current best branch stays alive,
+so at most `concurrency + 1` branch machines exist at once. Every phase
+(capture, fork, egress, strategy, verify, cleanup) emits a structured
+audit event with timings, available in `result.events` and live through
+the `onEvent` option. Cleanup failures never mask the result; they are
+collected in `result.cleanupErrors`.
+
+Options worth knowing:
+
+- `egress`: branch egress policy, default `false` (no egress). Pass
+  Virtax egress rules if a strategy legitimately needs the network.
+- `promoteEgress`: egress to apply to the winner after promotion. By
+  default the winner keeps the branch policy, so it stays cut off until
+  you deliberately open it.
+- `keepPoint`: keep the captured point for `rollback()`. Default removes
+  it after selection.
+- `strategyTimeoutSeconds` / `verifyTimeoutSeconds`: per-phase deadlines.
+  A timed-out strategy marks its branch `timeout` and the branch is
+  removed; other strategies continue.
+- `signal`: aborting cleans up every branch created so far and the point
+  (unless `keepPoint`), then throws with the cleanup errors attached.
+
+## Tests
+
+```bash
+npm test
+```
+
+Tests run against `virtax/testing` and cover winner selection, the
+all-strategies-fail path with rollback from the kept point, strategy
+timeouts, verify throwing, score-based selection across waves, egress
+being off inside branches, and loser cleanup.
+
+One fake-mode caveat, stated plainly: the fake control plane does not copy
+guest memory or files when a machine is forked from a point. The demo and
+tests therefore seed each fake fork with the service state the source had
+at capture time, which is what copied memory would provide on a real
+cluster. Everything after seeding (fork, egress, strategy exec, verify,
+selection, cleanup) is the real library code path.
+
+## Security notes on forks
+
+A fork is a copy of a running computer, and that cuts both ways:
+
+- Branches share the source's `/etc/machine-id`, SSH host keys, secrets in
+  memory and on disk, and any live sessions. Treat every branch as holding
+  the source's credentials. Do not fork a machine whose secrets a strategy
+  must not see, and rotate identity material inside a promoted winner
+  before exposing it.
+- Egress does not carry over from the source; a fresh fork defaults to
+  everything allowed. Forkline closes this by setting branch egress at
+  creation and re-applying it before strategies run, and the winner stays
+  on the branch policy unless `promoteEgress` says otherwise.
+- Verification is the only thing standing between a destructive strategy
+  and promotion. Write verify checks that would catch the damage you care
+  about, including state continuity checks like the demo's counter.
+
+## Honest limits
+
+- OCI machines only in v1; EFI machines and points are rejected.
+- One net device per branch, named after the source's first net device
+  (or `netDevice`). Machines with several nets need the extra devices
+  re-added by the caller.
+- Forks inherit the source's size; `cpus` and `memory` cannot be changed
+  for a machine resumed from a point, so branch size is source size.
+- No timing claims for real clusters yet. Capture and fork timings in the
+  audit events are measured per run, and the first real-cluster numbers
+  will come from running the demo, not from this README.
+- The source machine is left running and untouched. Promoting a winner
+  does not swap traffic or names; wiring the winner into your system is
+  the caller's job.
+
+## Layout
+
+- `src/forkline.ts`: the library (`branch`, `rollback`, `removeMachine`).
+- `src/demo.ts`: the demo CLI, fake and real modes.
+- `src/fake-service.ts`: the demo workload, its Python service scripts for
+  real machines, and the fake exec handler that simulates the same CLI.
+- `test/forkline.test.ts`: tests against the fake control plane.
