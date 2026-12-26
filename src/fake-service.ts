@@ -28,6 +28,23 @@ export function serviceCommand(subcommand: string): string[] {
   return [...SERVICE_CLI, subcommand];
 }
 
+/**
+ * Outbound egress probe: succeeds only if the machine can reach the
+ * internet. On a real cluster this is a plain HTTP request from inside
+ * the branch, so with egress off it must fail. The fake harness cannot
+ * make real requests; it recognizes the marker comment and fails the
+ * probe as a labelled simulation of egress being off. That simulation
+ * proves the demo wiring, not the network policy: only a real run
+ * proves egress is actually blocked.
+ */
+export const EGRESS_PROBE_COMMAND: readonly string[] = [
+  "python3",
+  "-c",
+  "import urllib.request; " +
+    "urllib.request.urlopen('http://example.com', timeout=3); " +
+    "print('reachable')  # forkline-egress-probe",
+];
+
 function readState(files: Map<string, FakeEntry>): ServiceState | undefined {
   const entry = files.get(SERVICE_STATE_PATH);
   if (entry?.bytes === undefined) return undefined;
@@ -63,6 +80,13 @@ export function fakeServiceExec(): (
     if (argv[0] === "true") return { code: 0, output: "" };
     if (argv[0] === "false") return { code: 1, output: "" };
     if (argv[0] === "echo") return { code: 0, output: `${argv.slice(1).join(" ")}\n` };
+    if (argv.some((part) => part.includes("forkline-egress-probe"))) {
+      // Simulated, and labelled as such: the fake plane has no network.
+      return {
+        code: 1,
+        errors: "egress blocked (simulated by fake harness, not a real request)\n",
+      };
+    }
 
     const cliIndex = argv.findIndex((part) => part.endsWith("forkline-service.py"));
     const subcommand =

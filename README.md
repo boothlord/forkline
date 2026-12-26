@@ -1,5 +1,7 @@
 <p align="center"><img src="assets/logo.png?v=2" alt="Forkline" width="360"></p>
 
+<p align="center"><a href="https://github.com/boothlord/forkline/actions/workflows/ci.yml"><img src="https://github.com/boothlord/forkline/actions/workflows/ci.yml/badge.svg" alt="CI"></a></p>
+
 Git for a running computer. Forkline is a branching runtime for AI agents
 built on [Virtax](https://virtax.dev): it captures a point of a live machine,
 forks one branch per strategy from that exact memory state, runs every
@@ -121,10 +123,11 @@ Winner selection: highest verify score wins, a missing score counts as 0,
 ties go to the earliest strategy. Strategies run in waves of
 `concurrency`; after each wave only the current best branch stays alive,
 so at most `concurrency + 1` branch machines exist at once. Every phase
-(capture, fork, egress, strategy, verify, cleanup) emits a structured
-audit event with timings, available in `result.events` and live through
-the `onEvent` option. Cleanup failures never mask the result; they are
-collected in `result.cleanupErrors`.
+(capture, fork, egress, strategy, verify, cleanup) emits a structured,
+hash-chained audit event with timings, available in `result.events` and
+live through the `onEvent` option; see Audit ledger below. Cleanup
+failures never mask the result; they are collected in
+`result.cleanupErrors`.
 
 Options worth knowing:
 
@@ -187,6 +190,72 @@ copied memory. No real nested run has been recorded yet, so there are
 no real nested timings to quote. The recorded real run above is still
 the only real-cluster data point in this README.
 
+## Audit ledger
+
+Every `branch()` call emits structured audit events (capture, fork,
+egress, strategy, verify, cleanup, point) and hash-chains them: each
+event carries a sequence number, the previous event's hash, and its own
+sha256 over the previous hash plus the canonical JSON of its fields.
+Editing, dropping, or reordering an event breaks verification from that
+point on:
+
+```ts
+import { serializeAuditLedger, verifyAuditChain, writeAuditLedger } from "./src/index.js";
+
+const verdict = verifyAuditChain(result.events);
+if (!verdict.ok) {
+  console.log("ledger broken at", verdict.brokenAt, verdict.reason);
+}
+await writeAuditLedger(result.events, "forkline-ledger.json");
+```
+
+Each level of a nested branch starts its own chain at the genesis hash
+and verifies independently. The demos print the verdict after every
+result table. This is tamper evidence, not tamper proof: there is no
+signing key, so whoever can rewrite the whole file can recompute a
+consistent chain. It catches quiet edits to a recorded run, which is
+the claim, and no more.
+
+## Rollback, exercised
+
+`rollback(point)` creates a fresh machine from a kept point: the
+computer as it was at capture time, memory included, egress off by
+default, point left in place for another rollback or removal. The
+rollback demo promotes a winner first, then rolls back and checks the
+restored machine matches the capture state (broken service, counter
+back at the baseline; the status call that observes it increments it,
+so it reads baseline + 1):
+
+```bash
+npm run demo:rollback        # fake, restored state seeded, labelled
+npm run demo:rollback:real   # real cluster, same code path as demo:real
+```
+
+No real rollback run has been recorded yet. The fake mode seeds the
+restored machine with the capture-time state for the same reason the
+other fake modes seed forks, and says so in its output.
+
+## Egress proof (opt-in)
+
+Branch egress is off by default and re-applied before strategies run,
+but the demos only assert the policy, they do not test it from inside
+the branch. With `FORKLINE_PROVE_EGRESS=1`, verify also tries an
+outbound HTTP request from inside each branch and requires it to fail;
+the detail column gains `egress=blocked`, and a branch that can reach
+the internet cannot win:
+
+```bash
+FORKLINE_PROVE_EGRESS=1 npm run demo:fake
+FORKLINE_PROVE_EGRESS=1 npm run demo:real
+```
+
+It is opt-in because on a real cluster each probe can add its timeout
+to verify, which matters on a small host. In fake mode the probe
+failure is simulated by the harness and labelled as such in code; that
+proves the wiring, not the network policy. Only a real run with the
+flag on proves egress is actually blocked, and no such run has been
+recorded yet.
+
 ## Benchmark
 
 `npm run bench` repeats capture plus fork (one trivial strategy through
@@ -219,7 +288,16 @@ all-strategies-fail path with rollback from the kept point, strategy
 timeouts, verify throwing, score-based selection across waves, egress
 being off inside branches, loser cleanup, nested branching (winner of
 winner, counter continuity through both levels, loser cleanup at both
-levels), and nested branching stopping when a level has no winner.
+levels), nested branching stopping when a level has no winner, the
+hash-chained audit ledger (chain verifies, serialized ledger
+round-trips, editing or dropping an event breaks verification),
+rollback after promotion restoring the capture state, and the fake
+egress probe failing as a labelled simulation.
+
+CI (`.github/workflows/ci.yml`) runs `npm ci`, the build, the tests,
+and the fake, nested, and rollback demos on every push and pull
+request. It uses no secrets and no real cluster; everything it runs is
+fake-mode, so a green badge proves the code path, not a cluster.
 
 One fake-mode caveat, stated plainly: the fake control plane does not copy
 guest memory or files when a machine is forked from a point. The demo and
@@ -256,9 +334,11 @@ A fork is a copy of a running computer, and that cuts both ways:
 - Real-cluster timings so far come from one demo run on one small
   laptop. Capture and fork timings in the audit events are measured per
   run; your numbers will differ with machine size and host load. The
-  nested demo and the benchmark both have real modes through the same
-  code paths, but no real nested or benchmark run has been recorded
-  yet.
+  nested demo, the rollback demo, the egress proof, and the benchmark
+  all have real modes through the same code paths, but no real nested,
+  rollback, egress-proof, or benchmark run has been recorded yet.
+- The audit ledger is tamper-evident, not tamper-proof: no signing key,
+  so a full rewrite can recompute a consistent chain.
 - The source machine is left running and untouched. Promoting a winner
   does not swap traffic or names; wiring the winner into your system is
   the caller's job.
@@ -266,9 +346,12 @@ A fork is a copy of a running computer, and that cuts both ways:
 ## Layout
 
 - `src/forkline.ts`: the library (`branch`, `branchNested`, `rollback`,
-  `removeMachine`).
-- `src/demo.ts`: the demo CLI, fake, real, and nested modes.
+  `removeMachine`, the hash-chained audit ledger helpers).
+- `src/demo.ts`: the demo CLI, fake, real, nested, and rollback modes.
 - `src/bench.ts`: the capture+fork benchmark harness, fake or real.
 - `src/fake-service.ts`: the demo workload, its Python service scripts for
-  real machines, and the fake exec handler that simulates the same CLI.
+  real machines, the egress probe command, and the fake exec handler
+  that simulates the same CLI.
 - `test/forkline.test.ts`: tests against the fake control plane.
+- `.github/workflows/ci.yml`: build, tests, and fake demos on push and
+  pull request, no secrets, no real cluster.

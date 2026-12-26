@@ -3,14 +3,18 @@ import { test } from "node:test";
 import { connect, MiB, type Client, type OciMachine } from "virtax";
 import { control, type Control } from "virtax/testing";
 import {
+  AUDIT_GENESIS_HASH,
   branch,
   branchNested,
   decodeOutput,
   rollback,
+  serializeAuditLedger,
+  verifyAuditChain,
   type Strategy,
   type Verify,
 } from "../src/index.js";
 import {
+  EGRESS_PROBE_COMMAND,
   fakeServiceExec,
   seedServiceState,
   serviceCommand,
@@ -377,4 +381,86 @@ test("nested branching stops when a level has no winner", async (t) => {
     machines.map((machine) => machine.id),
     [source.id],
   );
+});
+
+test("audit ledger is hash-chained and tampering breaks verification", async (t) => {
+  const { client, networkId, source, seedFork } = await harness(t);
+  const result = await branch(client, source, networkId, strategies, verifyService(), {
+    onEvent: seedFork,
+  });
+
+  assert.ok(result.events.length > 0);
+  assert.equal(result.events[0]?.seq, 0);
+  assert.equal(result.events[0]?.prevHash, AUDIT_GENESIS_HASH);
+  for (let i = 1; i < result.events.length; i += 1) {
+    assert.equal(result.events[i]?.seq, i);
+    assert.equal(result.events[i]?.prevHash, result.events[i - 1]?.hash);
+  }
+  assert.deepEqual(verifyAuditChain(result.events), { ok: true });
+  assert.deepEqual(verifyAuditChain([]), { ok: true });
+
+  // The serialized ledger round-trips and still verifies.
+  const parsed = JSON.parse(serializeAuditLedger(result.events)) as typeof result.events;
+  assert.deepEqual(verifyAuditChain(parsed), { ok: true });
+
+  // Editing one event's detail breaks the chain at that event.
+  const tampered = result.events.map((event, index) =>
+    index === 2 ? { ...event, detail: "forged" } : event,
+  );
+  const verdict = verifyAuditChain(tampered);
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.brokenAt, 2);
+
+  // Dropping an event breaks sequence and linkage.
+  const dropped = result.events.filter((_, index) => index !== 1);
+  assert.equal(verifyAuditChain(dropped).ok, false);
+});
+
+test("rollback after promotion restores the capture state", async (t) => {
+  const { cluster, client, networkId, source, seedFork } = await harness(t);
+  const result = await branch(client, source, networkId, strategies, verifyService(), {
+    keepPoint: true,
+    onEvent: seedFork,
+  });
+  assert.equal(result.winner?.strategy, "repair-in-place");
+  assert.equal(result.pointKept, true);
+  const winnerScore = result.outcomes.find(
+    (outcome) => outcome.status === "winner",
+  )?.score;
+  assert.equal(winnerScore, BASELINE + 1);
+
+  const restored = await rollback(client, result.point, networkId);
+  // Fake forks do not inherit guest state; seed what memory copy would
+  // give: the broken service with the counter at the capture baseline.
+  seedServiceState(cluster, restored.id, {
+    counter: BASELINE,
+    healthy: false,
+    mode: "broken",
+  });
+  const status = await client.machine.exec(restored, serviceCommand("status"));
+  const state = JSON.parse(decodeOutput(status.output)) as ServiceState;
+  // Status increments before reporting, so baseline reads back as +1,
+  // and the service is broken again: the capture moment, not the fix.
+  assert.equal(state.counter, BASELINE + 1);
+  assert.equal(state.healthy, false);
+  assert.equal(state.mode, "broken");
+  const net = await client.machine.net(restored.id, "eth0");
+  assert.equal(net.egress, false);
+
+  // Source, winner, and restored machine coexist; the point is untouched.
+  const machines = await client.machine.list();
+  assert.deepEqual(
+    machines.map((machine) => machine.id).sort(),
+    [source.id, result.winner.machine.id, restored.id].sort(),
+  );
+});
+
+test("fake egress probe fails as a labelled simulation", async () => {
+  const exec = fakeServiceExec();
+  const ran = await exec(
+    { command: EGRESS_PROBE_COMMAND } as Parameters<typeof exec>[0],
+    new Map(),
+  );
+  assert.notEqual(ran.code, 0);
+  assert.match(String(ran.errors ?? ""), /simulated by fake harness/);
 });

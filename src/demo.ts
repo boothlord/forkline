@@ -5,11 +5,14 @@ import {
   branchNested,
   decodeOutput,
   removeMachine,
+  rollback,
+  verifyAuditChain,
   type BranchResult,
   type Strategy,
   type Verify,
 } from "./index.js";
 import {
+  EGRESS_PROBE_COMMAND,
   SERVICE_CLI_PY,
   SERVICE_PY,
   fakeServiceExec,
@@ -31,7 +34,21 @@ import {
  * second set of strategies. The level 2 baseline is the level 1 winner's
  * counter, so continuity has to carry through both captures:
  * baseline 5, level 1 winner 6, level 2 winner past 6.
+ *
+ * Rollback mode (demo:rollback) promotes a winner, then rolls back to the
+ * kept point and checks the restored machine matches the capture state:
+ * broken service, counter back at the baseline (the status call that
+ * observes it increments it by one, so it reads baseline + 1).
+ *
+ * Egress proof is opt-in (FORKLINE_PROVE_EGRESS=1): verify then also
+ * tries an outbound HTTP request from inside each branch and requires it
+ * to fail. It is off by default so the recorded demo path stays exactly
+ * as proven on a small host; on a real cluster each probe can add its
+ * timeout to verify. In fake mode the probe failure is simulated by the
+ * harness and labelled as such; only a real run proves the policy.
  */
+
+const PROVE_EGRESS = process.env.FORKLINE_PROVE_EGRESS === "1";
 
 const IMAGE = process.env.FORKLINE_IMAGE ?? "docker.io/library/python:3.13-alpine";
 
@@ -39,8 +56,9 @@ async function execText(
   client: Client,
   machine: OciMachine,
   command: readonly string[],
+  timeout = 30,
 ): Promise<{ code: number; text: string }> {
-  const result = await client.machine.exec(machine, command, { timeout: 30 });
+  const result = await client.machine.exec(machine, command, { timeout });
   return { code: result.code, text: decodeOutput(result.output).trim() };
 }
 
@@ -114,16 +132,25 @@ function demoStrategies(): Strategy[] {
 
 function demoVerify(baseline: number): Verify {
   return async ({ client, machine }) => {
+    let egressDetail = "";
+    let egressBlocked = true;
+    if (PROVE_EGRESS) {
+      const probe = await execText(client, machine, EGRESS_PROBE_COMMAND, 10);
+      egressBlocked = probe.code !== 0;
+      egressDetail = egressBlocked ? " egress=blocked" : " egress=REACHABLE";
+    }
     const { code, text } = await execText(client, machine, serviceCommand("status"));
-    if (code !== 0) return { ok: false, detail: "service unreachable" };
+    if (code !== 0) {
+      return { ok: false, detail: `service unreachable${egressDetail}` };
+    }
     const state = JSON.parse(text) as ServiceState;
     const continuity = state.counter > baseline;
     return {
-      ok: state.healthy && continuity,
+      ok: state.healthy && continuity && egressBlocked,
       score: state.counter,
       detail:
         `healthy=${state.healthy} counter=${state.counter} ` +
-        `baseline=${baseline} continuity=${continuity}`,
+        `baseline=${baseline} continuity=${continuity}${egressDetail}`,
     };
   };
 }
@@ -161,6 +188,12 @@ function printResult(result: BranchResult): void {
   if (result.cleanupErrors.length > 0) {
     console.log(`cleanup errors: ${JSON.stringify(result.cleanupErrors)}`);
   }
+  const verdict = verifyAuditChain(result.events);
+  console.log(
+    verdict.ok
+      ? `audit ledger: ${result.events.length} events, hash chain verifies`
+      : `audit ledger BROKEN at ${verdict.brokenAt}: ${verdict.reason}`,
+  );
 }
 
 async function run(mode: "fake" | "real"): Promise<void> {
@@ -354,12 +387,118 @@ async function runNested(mode: "fake" | "real"): Promise<void> {
   }
 }
 
+async function runRollback(mode: "fake" | "real"): Promise<void> {
+  let cluster: Control | undefined;
+  let client: Client;
+  if (mode === "fake") {
+    cluster = await control({ exec: fakeServiceExec() });
+    client = await connect({ endpoint: "fake", apiKey: "fake" });
+    console.log(
+      "Forkline rollback demo (fake control plane: timings are fake, no cluster involved)",
+    );
+  } else {
+    client = await connect();
+    console.log("Forkline rollback demo (real cluster)");
+  }
+
+  try {
+    const { networkId, run, source, baseline } = await setupSource(client);
+    console.log(
+      `source ${source.id} running a broken service, counter baseline ${baseline}`,
+    );
+    const concurrency = Number(process.env.FORKLINE_CONCURRENCY ?? "3");
+    const result = await branch(
+      client,
+      source,
+      networkId as `net_${string}`,
+      demoStrategies(),
+      demoVerify(baseline),
+      {
+        name: `forkline-rollback-${run}`,
+        concurrency,
+        keepPoint: true,
+        onEvent: (event) => {
+          if (cluster !== undefined && event.type === "fork-done" && event.machineId) {
+            seedServiceState(cluster, event.machineId, {
+              counter: baseline,
+              healthy: false,
+              mode: "broken",
+            });
+          }
+        },
+      },
+    );
+    printResult(result);
+    if (result.winner === undefined) {
+      throw new Error("no strategy passed verification");
+    }
+    const winnerScore = result.outcomes.find(
+      (outcome) => outcome.status === "winner",
+    )?.score;
+    console.log(
+      `promoted ${result.winner.strategy} counter=${winnerScore} on machine ` +
+        `${result.winner.machine.id}`,
+    );
+
+    const restored = await rollback(client, result.point, networkId as `net_${string}`, {
+      name: `forkline-rolled-back-${run}`,
+    });
+    if (cluster !== undefined) {
+      // The fake plane does not copy guest memory from a point, so seed
+      // the capture-time state a real rollback would resume with. The
+      // rollback() call itself is the same code path as real mode.
+      seedServiceState(cluster, restored.id, {
+        counter: baseline,
+        healthy: false,
+        mode: "broken",
+      });
+      console.log(
+        "fake mode: restored state seeded (fake plane does not copy memory)",
+      );
+    }
+    const state = await status(client, restored);
+    // Status increments the counter before reporting, so a machine
+    // restored to the capture baseline reads baseline + 1, broken again.
+    const matches = !state.healthy && state.counter === baseline + 1;
+    console.log(
+      `rolled back to point ${result.point.id} on machine ${restored.id}: ` +
+        `healthy=${state.healthy} counter=${state.counter} ` +
+        `capture baseline=${baseline} matches-capture=${matches}`,
+    );
+    if (!matches) {
+      throw new Error("rolled-back machine does not match the capture state");
+    }
+
+    if (mode === "fake") {
+      await removeMachine(client, restored);
+      await removeMachine(client, result.winner.machine);
+      await removeMachine(client, source);
+      await client.point.remove(result.point);
+      await client.network.remove(networkId as `net_${string}`);
+      console.log(
+        "fake rollback demo cleaned up: restored, winner, source, point and network removed",
+      );
+    } else {
+      console.log(
+        `left running for inspection: source=${source.id} ` +
+          `winner=${result.winner.machine.id} restored=${restored.id} ` +
+          `point=${result.point.id} network=${networkId}`,
+      );
+      console.log("remove them with vx when done (vx machine remove, after stopping)");
+    }
+  } finally {
+    await client.close();
+    await cluster?.close();
+  }
+}
+
 const mode = process.argv[2];
 const nested = mode === "nested" || mode === "nested-real";
+const rollbackMode = mode === "rollback" || mode === "rollback-real";
 const effectiveMode: "fake" | "real" | undefined =
-  mode === "fake"
+  mode === "fake" || mode === "rollback"
     ? "fake"
-    : mode === "real" || mode === "nested-real"
+    : mode === "real" || mode === "nested-real" || mode === "rollback-real"
       ? "real"
       : mode === "nested"
         ? // demo:nested runs fake unless a real cluster is configured.
@@ -368,10 +507,17 @@ const effectiveMode: "fake" | "real" | undefined =
           : "fake"
         : undefined;
 if (effectiveMode === undefined) {
-  console.error("usage: demo.js <fake|real|nested|nested-real>");
+  console.error(
+    "usage: demo.js <fake|real|nested|nested-real|rollback|rollback-real>",
+  );
   process.exit(2);
 }
-(nested ? runNested(effectiveMode) : run(effectiveMode)).catch((error: unknown) => {
+(nested
+  ? runNested(effectiveMode)
+  : rollbackMode
+    ? runRollback(effectiveMode)
+    : run(effectiveMode)
+).catch((error: unknown) => {
   console.error(error instanceof Error ? error.message : String(error));
   if (error !== null && typeof error === "object" && "failure" in error) {
     console.error(JSON.stringify(error.failure));

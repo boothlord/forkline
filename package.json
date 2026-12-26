@@ -13,6 +13,8 @@
     "demo:real": "npm run build && node dist/src/demo.js real",
     "demo:nested": "npm run build && node dist/src/demo.js nested",
     "demo:nested:real": "npm run build && node dist/src/demo.js nested-real",
+    "demo:rollback": "npm run build && node dist/src/demo.js rollback",
+    "demo:rollback:real": "npm run build && node dist/src/demo.js rollback-real",
     "bench": "npm run build && node dist/src/bench.js"
   },
   "keywords": [],

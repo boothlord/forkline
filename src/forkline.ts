@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import type {
   Arrival,
   Client,
@@ -112,6 +114,102 @@ export interface AuditEvent {
   readonly machineId?: MachineId;
   readonly durationMs?: number;
   readonly detail?: string;
+  /** Position in this branch() call's audit chain, starting at 0. */
+  readonly seq: number;
+  /** Hash of the previous event, or AUDIT_GENESIS_HASH for seq 0. */
+  readonly prevHash: string;
+  /**
+   * sha256 over prevHash plus the canonical JSON of every other field.
+   * Editing, dropping, or reordering any earlier event breaks every hash
+   * after it, which verifyAuditChain() detects. This is tamper evidence,
+   * not tamper proof: there is no signing key, so someone who can rewrite
+   * the whole ledger can recompute a consistent chain.
+   */
+  readonly hash: string;
+}
+
+/** prevHash of the first event in every chain: 64 zero hex digits. */
+export const AUDIT_GENESIS_HASH = "0".repeat(64);
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => canonicalJson(entry)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries
+    .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`)
+    .join(",")}}`;
+}
+
+function auditHash(event: Omit<AuditEvent, "hash">): string {
+  return createHash("sha256")
+    .update(`${event.prevHash}\n${canonicalJson(event)}`)
+    .digest("hex");
+}
+
+export interface AuditChainVerdict {
+  readonly ok: boolean;
+  /** Index of the first event that fails verification, when not ok. */
+  readonly brokenAt?: number;
+  readonly reason?: string;
+}
+
+/**
+ * Verifies a hash-chained audit ledger: sequence numbers contiguous from
+ * 0, each prevHash matching the previous event's hash, and each hash
+ * recomputing from the event's canonical JSON. An empty chain verifies.
+ * Each branch() call starts its own chain at the genesis hash, so nested
+ * levels verify independently.
+ */
+export function verifyAuditChain(
+  events: readonly AuditEvent[],
+): AuditChainVerdict {
+  let prevHash = AUDIT_GENESIS_HASH;
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index] as AuditEvent;
+    if (event.seq !== index) {
+      return {
+        ok: false,
+        brokenAt: index,
+        reason: `seq ${event.seq} at position ${index}`,
+      };
+    }
+    if (event.prevHash !== prevHash) {
+      return {
+        ok: false,
+        brokenAt: index,
+        reason: "prevHash does not match the previous event hash",
+      };
+    }
+    const { hash, ...unsigned } = event;
+    if (auditHash(unsigned) !== hash) {
+      return {
+        ok: false,
+        brokenAt: index,
+        reason: "hash does not recompute from the event contents",
+      };
+    }
+    prevHash = hash;
+  }
+  return { ok: true };
+}
+
+/** Serializes an audit ledger as pretty JSON with a trailing newline. */
+export function serializeAuditLedger(events: readonly AuditEvent[]): string {
+  return `${JSON.stringify(events, null, 2)}\n`;
+}
+
+/** Writes an audit ledger to a JSON file (UTF-8). */
+export async function writeAuditLedger(
+  events: readonly AuditEvent[],
+  path: string,
+): Promise<void> {
+  await writeFile(path, serializeAuditLedger(events), "utf8");
 }
 
 export type OutcomeStatus = "winner" | "rejected" | "failed" | "timeout";
@@ -269,16 +367,24 @@ export async function branch(
   const started = now();
   const events: AuditEvent[] = [];
   const cleanupErrors: CleanupError[] = [];
+  let lastHash = AUDIT_GENESIS_HASH;
   const emit = (
     type: AuditEventType,
-    fields: Omit<AuditEvent, "type" | "at" | "elapsedMs"> = {},
+    fields: Omit<
+      AuditEvent,
+      "type" | "at" | "elapsedMs" | "seq" | "prevHash" | "hash"
+    > = {},
   ): void => {
-    const event: AuditEvent = {
+    const unsigned: Omit<AuditEvent, "hash"> = {
       type,
       at: new Date().toISOString(),
       elapsedMs: Math.round(now() - started),
       ...fields,
+      seq: events.length,
+      prevHash: lastHash,
     };
+    const event: AuditEvent = { ...unsigned, hash: auditHash(unsigned) };
+    lastHash = event.hash;
     events.push(event);
     options.onEvent?.(event);
   };
