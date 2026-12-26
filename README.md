@@ -70,6 +70,23 @@ the network running for inspection, printing their ids. Branch waves are
 capped by `FORKLINE_CONCURRENCY` (default 3); lower it on a small host,
 since the source plus the live branches all hold memory at once.
 
+One real run on a single-node Virtax 0.1.21 cluster (a laptop with
+3.7 GiB RAM, `FORKLINE_CONCURRENCY=2`, 26 December 2026):
+
+```text
+source running a broken service, counter baseline 5
+capture 771ms, total 23459ms
+destructive-kill  rejected  fork 316ms  service unreachable
+restart-service   rejected  fork 398ms  healthy=true counter=1 continuity=false
+repair-in-place   winner    fork 193ms  healthy=true counter=6 continuity=true
+```
+
+The winner's counter continued past the capture baseline, which only
+happens if the branch inherited the source's running memory. The total
+includes the demo's own service start and status polling; capture and
+fork are the cluster-side numbers. One run on one small host, so treat
+the timings as a data point, not a benchmark.
+
 ## Use the library
 
 ```ts
@@ -167,9 +184,9 @@ A fork is a copy of a running computer, and that cuts both ways:
   re-added by the caller.
 - Forks inherit the source's size; `cpus` and `memory` cannot be changed
   for a machine resumed from a point, so branch size is source size.
-- No timing claims for real clusters yet. Capture and fork timings in the
-  audit events are measured per run, and the first real-cluster numbers
-  will come from running the demo, not from this README.
+- Real-cluster timings so far come from one demo run on one small
+  laptop. Capture and fork timings in the audit events are measured per
+  run; your numbers will differ with machine size and host load.
 - The source machine is left running and untouched. Promoting a winner
   does not swap traffic or names; wiring the winner into your system is
   the caller's job.
